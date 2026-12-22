@@ -53,6 +53,4 @@ What `Signet.getResult()` returns on the page opens with `signet.OpenResult(seal
 the same answer as `Assess` (a `map[string]any`), or `nil` when the key, the session or its age (two minutes at most) does not match.
 Pass the old and the new key together while a rotation waits, and accept each session id once.
 
-`go test ./...` runs its checks against a local server, with no network.
-
 MIT License.
