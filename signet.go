@@ -1,4 +1,5 @@
-// Package signet is the Signet Sentry server SDK for Go: assess a session, read and search sessions, and verify webhooks.
+// Package signet is the Signet Sentry server SDK for Go: assess a session, read and search sessions, run workflows, ID verifications and
+// photo proofs, and verify webhooks.
 // Keep your secret key (sk_live_...) on the server; never send it to a browser.
 //
 //	client, err := signet.New(os.Getenv("SIGNET_SECRET_KEY"))
@@ -15,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	mathrand "math/rand/v2"
 	"net"
 	"net/http"
@@ -26,7 +28,7 @@ import (
 )
 
 // Version is this package's version, sent in the User-Agent header.
-const Version = "2.0.0"
+const Version = "2.1.0"
 
 // Client calls the Signet API with a secret key. It is safe for concurrent use.
 type Client struct {
@@ -152,8 +154,49 @@ func (c *Client) Assess(ctx context.Context, in AssessInput) (map[string]any, er
 	if _, ok := body["profile"]; !ok && c.profile != "" {
 		body["profile"] = c.profile
 	}
-	var answer map[string]any
-	return answer, c.send(ctx, http.MethodPost, "/v1/sessions/"+url.PathEscape(in.SessionID), body, &answer)
+	return c.object(ctx, http.MethodPost, "/v1/sessions/"+url.PathEscape(in.SessionID), body)
+}
+
+// Checked is what Check answers.
+type Checked struct {
+	// Decision is what to do: "allow", "review" or "deny". It is "allow" when nothing was checked.
+	Decision string
+	// Answer is the assessment, as Assess gives it; nil when nothing was checked.
+	Answer map[string]any
+	// Err says why nothing was checked: the request had no session ID, or no answer came. Check has written it to the log.
+	Err error
+}
+
+// Check is the whole server step in one call, for the request a handler is answering. The session ID (Signet.send's header, else the
+// form's signet_session_id), the IP and the User-Agent are read from r; a SessionID, IP or UserAgent in the input is used instead (a
+// session ID in a JSON body, the visitor's address behind a proxy). It waits 5 seconds at most and always gives a Decision: with no
+// session ID or no answer that is "allow", with the reason in Err and in the standard log.
+func (c *Client) Check(r *http.Request, in AssessInput) Checked {
+	if in.SessionID == "" {
+		in.SessionID = r.Header.Get("X-Signet-Session")
+	}
+	if in.SessionID == "" {
+		in.SessionID = r.FormValue("signet_session_id")
+	}
+	if in.IP == "" {
+		in.IP, _, _ = net.SplitHostPort(r.RemoteAddr)
+	}
+	if in.UserAgent == "" {
+		in.UserAgent = r.UserAgent()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	quick := *c
+	quick.timeout = min(c.timeout, 3*time.Second)
+	answer, err := quick.Assess(ctx, in)
+	if err == nil {
+		if decision, ok := answer["decision"].(string); ok {
+			return Checked{Decision: decision, Answer: answer}
+		}
+		err = errors.New("signet: the answer had no decision")
+	}
+	log.Printf("Signet: not checked, so the decision is \"allow\": %v", err)
+	return Checked{Decision: "allow", Err: err}
 }
 
 // Session reads a session's last assessment, as Assess answered it, without scoring it again: it uses no allowance
@@ -162,8 +205,7 @@ func (c *Client) Session(ctx context.Context, sessionID string) (map[string]any,
 	if sessionID == "" {
 		return nil, errors.New("signet: sessionID is required")
 	}
-	var answer map[string]any
-	return answer, c.send(ctx, http.MethodGet, "/v1/sessions/"+url.PathEscape(sessionID), nil, &answer)
+	return c.object(ctx, http.MethodGet, "/v1/sessions/"+url.PathEscape(sessionID), nil)
 }
 
 // UpdateSession adds what you learned to a session (PATCH /v1/sessions/{sessionId}). changes, under the API's names: user_id and tags
@@ -173,8 +215,7 @@ func (c *Client) UpdateSession(ctx context.Context, sessionID string, changes ma
 	if sessionID == "" || len(changes) == 0 {
 		return nil, errors.New("signet: sessionID and at least one change are required")
 	}
-	var answer map[string]any
-	return answer, c.send(ctx, http.MethodPatch, "/v1/sessions/"+url.PathEscape(sessionID), changes, &answer)
+	return c.object(ctx, http.MethodPatch, "/v1/sessions/"+url.PathEscape(sessionID), changes)
 }
 
 // SetDeviceFlags sets the two flags Apple keeps for the iPhone of a session (POST /v1/sessions/{sessionId}/device-flags). A nil flag
@@ -191,8 +232,7 @@ func (c *Client) SetDeviceFlags(ctx context.Context, sessionID string, first, se
 	if second != nil {
 		body["second"] = *second
 	}
-	var answer map[string]any
-	return answer, c.send(ctx, http.MethodPost, "/v1/sessions/"+url.PathEscape(sessionID)+"/device-flags", body, &answer)
+	return c.object(ctx, http.MethodPost, "/v1/sessions/"+url.PathEscape(sessionID)+"/device-flags", body)
 }
 
 // SplitSessions says that two sessions with one visitor ID are two devices (POST /v1/sessions/{sessionId}/split). The device the ID was
@@ -202,8 +242,7 @@ func (c *Client) SplitSessions(ctx context.Context, sessionID, otherSessionID st
 	if sessionID == "" || otherSessionID == "" {
 		return nil, errors.New("signet: sessionID and otherSessionID are required")
 	}
-	var answer map[string]any
-	return answer, c.send(ctx, http.MethodPost, "/v1/sessions/"+url.PathEscape(sessionID)+"/split", map[string]any{"other_session_id": otherSessionID}, &answer)
+	return c.object(ctx, http.MethodPost, "/v1/sessions/"+url.PathEscape(sessionID)+"/split", map[string]any{"other_session_id": otherSessionID})
 }
 
 // UndoSplit takes a split back (DELETE /v1/sessions/{sessionId}/split): sessionID is a session that has the new ID. Both IDs stay and
@@ -212,8 +251,7 @@ func (c *Client) UndoSplit(ctx context.Context, sessionID string) (map[string]an
 	if sessionID == "" {
 		return nil, errors.New("signet: sessionID is required")
 	}
-	var answer map[string]any
-	return answer, c.send(ctx, http.MethodDelete, "/v1/sessions/"+url.PathEscape(sessionID)+"/split", nil, &answer)
+	return c.object(ctx, http.MethodDelete, "/v1/sessions/"+url.PathEscape(sessionID)+"/split", nil)
 }
 
 // SessionFilters narrow SearchSessions. Every field is optional; an empty one is not sent.
@@ -284,6 +322,89 @@ func (c *Client) SearchSessions(ctx context.Context, f SessionFilters) (*Session
 		return nil, err
 	}
 	return page, nil
+}
+
+// StartWorkflow starts a run of a published workflow (POST /v1/workflows/{workflowId}/runs): send the customer to the answer's url, or
+// give its client_token to your page. input, under the API's names (all optional, nil for none): reference, user_id, session_id, email,
+// phone, name, url, campaign, amount, currency, locale, return_url. draft true (with a test key) runs the workflow's draft instead of its
+// live version.
+func (c *Client) StartWorkflow(ctx context.Context, workflowID string, input map[string]any) (map[string]any, error) {
+	if workflowID == "" {
+		return nil, errors.New("signet: workflowID is required")
+	}
+	body := map[string]any{}
+	for k, v := range input {
+		body[k] = v
+	}
+	path := "/v1/workflows/" + url.PathEscape(workflowID) + "/runs"
+	if body["draft"] == true {
+		path += "?draft=true"
+	}
+	delete(body, "draft")
+	return c.object(ctx, http.MethodPost, path, body)
+}
+
+// WorkflowRun reads one run of a workflow (GET /v1/workflows/{workflowId}/runs/{runId}): status, decision, risk_score, reason_codes, steps
+// and inputs.
+func (c *Client) WorkflowRun(ctx context.Context, workflowID, runID string) (map[string]any, error) {
+	if workflowID == "" || runID == "" {
+		return nil, errors.New("signet: workflowID and runID are required")
+	}
+	return c.object(ctx, http.MethodGet, "/v1/workflows/"+url.PathEscape(workflowID)+"/runs/"+url.PathEscape(runID), nil)
+}
+
+// CreateVerification makes an ID verification link (POST /v1/verifications): send the customer to the answer's url. input, under the
+// API's names: assurance_level or checks, reference, return_url, document_type, min_age, session_id, expected, customer_id, scenario
+// (test keys), and any other field the API reference lists.
+func (c *Client) CreateVerification(ctx context.Context, input map[string]any) (map[string]any, error) {
+	if input == nil {
+		input = map[string]any{}
+	}
+	return c.object(ctx, http.MethodPost, "/v1/verifications", input)
+}
+
+// Verification reads an ID verification (GET /v1/verifications/{id}): status, decision, reason codes. Read it when the customer returns
+// or on verification.completed.
+func (c *Client) Verification(ctx context.Context, verificationID string) (map[string]any, error) {
+	if verificationID == "" {
+		return nil, errors.New("signet: verificationID is required")
+	}
+	return c.object(ctx, http.MethodGet, "/v1/verifications/"+url.PathEscape(verificationID), nil)
+}
+
+// CreatePhotoProof asks for live photos of an item (POST /v1/photo-proofs): send the customer to the answer's url. input, under the
+// API's names: reference, customer, prompt, shots (1 to 6), return_url, scenario (test keys).
+func (c *Client) CreatePhotoProof(ctx context.Context, input map[string]any) (map[string]any, error) {
+	if input == nil {
+		input = map[string]any{}
+	}
+	return c.object(ctx, http.MethodPost, "/v1/photo-proofs", input)
+}
+
+// PhotoProof reads a photo proof (GET /v1/photo-proofs/{id}): status, verdict ("genuine", "review" or "suspect"), risk_score, reasons
+// and each photo's finding.
+func (c *Client) PhotoProof(ctx context.Context, proofID string) (map[string]any, error) {
+	if proofID == "" {
+		return nil, errors.New("signet: proofID is required")
+	}
+	return c.object(ctx, http.MethodGet, "/v1/photo-proofs/"+url.PathEscape(proofID), nil)
+}
+
+// Request makes any other call of the API, with the same retries, time limit, Idempotency-Key and errors as the methods above:
+// c.Request(ctx, http.MethodGet, "/v1/usage", nil). path begins with /v1/, with each value in it escaped by url.PathEscape. body is sent
+// as JSON, nil for none. The answer must be a JSON object: a file (a PDF, a photo, CSV) is not read.
+func (c *Client) Request(ctx context.Context, method, path string, body any) (map[string]any, error) {
+	if !strings.HasPrefix(path, "/v1/") {
+		return nil, errors.New("signet: path must begin with /v1/")
+	}
+	return c.object(ctx, strings.ToUpper(method), path, body)
+}
+
+// object makes a call and gives its answer. The answer is read after the call: Go leaves the order open in "return answer, send(&answer)".
+func (c *Client) object(ctx context.Context, method, path string, body any) (map[string]any, error) {
+	var answer map[string]any
+	err := c.send(ctx, method, path, body, &answer)
+	return answer, err
 }
 
 // send makes one call, tried again (WithMaxRetries times, 2 by default) when that is safe: no answer, a 5xx, a 429 that says when to
